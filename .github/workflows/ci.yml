@@ -173,6 +173,7 @@ jobs:
         run: cargo audit --deny unsound
 
   python-lint:
+    if: ${{ github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'ci:macos' }}
     name: Python lint
     runs-on: ubuntu-latest
     timeout-minutes: 30
