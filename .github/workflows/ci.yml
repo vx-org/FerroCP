@@ -3,6 +3,7 @@ name: CI
 on:
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, labeled]
   push:
     branches: [main]
   workflow_dispatch:
@@ -11,7 +12,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.ref }}${{ (github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'ci:macos') && format('-noop-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
 env:
@@ -20,6 +21,7 @@ env:
 
 jobs:
   rust-fmt:
+    if: ${{ github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'ci:macos' }}
     name: Rust fmt
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -43,6 +45,7 @@ jobs:
   # lint flags override manifest levels, so `-D warnings` would silently
   # resurrect every one of them and bury real findings in noise.
   rust-clippy:
+    if: ${{ github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'ci:macos' }}
     name: Rust clippy
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -77,13 +80,15 @@ jobs:
   # are compiled by the step above but not executed here: they are criterion
   # harnesses, not correctness checks.
   rust-test:
+    if: ${{ github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'ci:macos' }}
     name: Rust test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # Gate macOS on PRs behind the ci:macos label; push to main and manual runs keep macOS.
+        os: ${{ fromJSON((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:macos')) && '["ubuntu-latest","windows-latest","macos-latest"]' || '["ubuntu-latest","windows-latest"]') }}
     steps:
       - uses: actions/checkout@v7
 
@@ -121,6 +126,7 @@ jobs:
   # deprecated `serde_yaml`); both are wired in here so new advisories and
   # license/ban violations block the PR.
   cargo-deny:
+    if: ${{ github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'ci:macos' }}
     name: cargo deny
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -142,6 +148,7 @@ jobs:
         run: cargo deny check
 
   cargo-audit:
+    if: ${{ github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'ci:macos' }}
     name: cargo audit
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -210,13 +217,15 @@ jobs:
   # libpython (the `extension-module` feature), which `cargo check` never
   # exercises.
   python-build:
+    if: ${{ github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'ci:macos' }}
     name: Python extension build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # Gate macOS on PRs behind the ci:macos label; push to main and manual runs keep macOS.
+        os: ${{ fromJSON((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:macos')) && '["ubuntu-latest","windows-latest","macos-latest"]' || '["ubuntu-latest","windows-latest"]') }}
     env:
       # Pin the interpreter: `requires-python = ">=3.9"` alone lets uv resolve
       # to a CPython newer than the declared support matrix.
@@ -263,6 +272,7 @@ jobs:
   # built CLI binary as well as the extension module, and the `e2e` job below
   # runs it on all three platforms instead.
   python-test:
+    if: ${{ github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'ci:macos' }}
     name: Python tests
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -319,13 +329,15 @@ jobs:
   # FERROCP_E2E_CLI so the tests exercise exactly this build rather than
   # whatever happens to be in `target/`.
   e2e:
+    if: ${{ github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'ci:macos' }}
     name: E2E (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # Gate macOS on PRs behind the ci:macos label; push to main and manual runs keep macOS.
+        os: ${{ fromJSON((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:macos')) && '["ubuntu-latest","windows-latest","macos-latest"]' || '["ubuntu-latest","windows-latest"]') }}
     env:
       UV_PYTHON: "3.11"
     steps:
