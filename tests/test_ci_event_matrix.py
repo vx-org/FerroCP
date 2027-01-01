@@ -7,6 +7,7 @@ optional macOS validation jobs.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -67,8 +68,15 @@ def job_names(workflow: dict[str, Any]) -> set[str]:
 def evaluate_guard(guard: str, action: str | None, label: str | None) -> bool:
     """Evaluate the supported subset of GitHub Actions `if` expressions."""
     expr = guard.removeprefix("${{").removesuffix("}}").strip()
-    assert expr == "github.event.label.name == 'ci:macos'"
-    return action == "labeled" and label == OPT_IN_LABEL
+    terms = [term.strip() for term in expr.split("&&")]
+    for term in terms:
+        match = re.fullmatch(r"github\.event\.([\w.]+)\s*==\s*'([^']+)'", term)
+        assert match is not None, f"Unsupported guard expression: {term}"
+        field, expected = match.groups()
+        actual = action if field == "action" else label if field == "label.name" else None
+        if actual != expected:
+            return False
+    return bool(terms)
 
 
 def check_names_for_event(
@@ -194,12 +202,25 @@ def test_macos_opt_in_workflow_event_matrix(
     assert pr_trigger["branches"] == ["main"]
     assert set(pr_trigger["types"]) == {"labeled", "unlabeled"}
     assert macos["jobs"].keys() == MACOS_OPT_IN_JOBS.keys()
+    expected_guard = "${{ github.event.action == 'labeled' && github.event.label.name == 'ci:macos' }}"
     for key, name in MACOS_OPT_IN_JOBS.items():
         assert macos["jobs"][key]["name"] == name
-        assert macos["jobs"][key]["if"].strip() == "${{ github.event.label.name == 'ci:macos' }}"
+        assert macos["jobs"][key]["if"].strip() == expected_guard
     emitted = check_names_for_event(*workflows, "pull_request", action, label)
     assert emitted == expected
     assert emitted.isdisjoint(REQUIRED_CHECK_NAMES)
+
+
+@pytest.mark.parametrize("label", ["documentation", "bug", OPT_IN_LABEL])
+def test_macos_opt_in_concurrency_isolates_unrelated_labels(
+    workflows: tuple[dict[str, Any], dict[str, Any]],
+    label: str,
+) -> None:
+    """Adding or removing unrelated labels must not cancel running `ci:macos` jobs."""
+    _, macos = workflows
+    group = macos["concurrency"]["group"]
+    assert group == "ci-macos-${{ github.ref }}-${{ github.event.label.name }}"
+    assert macos["concurrency"]["cancel-in-progress"] is True
 
 
 def test_no_check_name_collision_between_workflows(workflows: tuple[dict[str, Any], dict[str, Any]]) -> None:
