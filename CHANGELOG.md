@@ -10,6 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Initial project structure
 - Basic repository setup
 
+## [1.2.0](https://github.com/vx-org/FerroCP/compare/v1.1.0...v1.2.0) (2027-01-01)
+
+
+### Features
+
+* **distribution:** add standard archive and resumable HTTP range slice ([#158](https://github.com/vx-org/FerroCP/issues/158)) ([9f9ff30](https://github.com/vx-org/FerroCP/commit/9f9ff3075486dc73a482ed85e399bf5635298bf6))
+
 ## [1.1.0](https://github.com/loonghao/FerroCP/compare/v1.0.3...v1.1.0) (2026-12-24)
 
 
