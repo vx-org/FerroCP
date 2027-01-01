@@ -126,38 +126,65 @@ pub fn inspect_archive_bytes(
 /// Extract a standard archive or complete volume set into `dest`, refusing unsafe paths.
 ///
 /// `dest` must not already exist or contain entries: no source file is ever
-/// overwritten. Returns the typed index of the extracted entries.
+/// overwritten. Files are written to a sibling staging directory and moved
+/// into `dest` only after every entry and the expected manifest are verified,
+/// so a failed extraction never leaves partial files behind.
 pub fn extract_archive(
     archive_path: &Path,
     dest: &Path,
     expected_files: Option<&BTreeMap<String, String>>,
 ) -> Result<ArchiveIndex, DistributionError> {
     if dest.exists() {
-        if std::fs::read_dir(dest)
-            .map(|mut entries| entries.next().is_some())
-            .unwrap_or(true)
+        if !dest.is_dir()
+            || std::fs::read_dir(dest)
+                .map(|mut entries| entries.next().is_some())
+                .unwrap_or(true)
         {
             return Err(DistributionError::new(
                 FailureKind::InvalidArchive,
                 "extraction destination is not empty; refusing to overwrite",
             ));
         }
-    } else {
-        std::fs::create_dir_all(dest).map_err(|e| {
-            DistributionError::new(FailureKind::Transport, format!("create destination: {e}"))
-        })?;
     }
-    match extract_inner(archive_path, dest, expected_files) {
-        Ok(index) => Ok(index),
-        Err(err) => {
-            if let Ok(mut entries) = std::fs::read_dir(dest) {
-                if entries.next().is_none() {
-                    let _ = std::fs::remove_dir(dest);
-                }
-            }
-            Err(err)
+
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| {
+        DistributionError::new(
+            FailureKind::Transport,
+            format!("create destination parent: {e}"),
+        )
+    })?;
+    let staging = tempfile::Builder::new()
+        .prefix(".ferrocp-extract-")
+        .tempdir_in(parent)
+        .map_err(|e| {
+            DistributionError::new(FailureKind::Transport, format!("create staging dir: {e}"))
+        })?;
+
+    let index = extract_inner(archive_path, staging.path(), expected_files)?;
+    if !dest.exists() {
+        std::fs::rename(staging.path(), dest).map_err(|e| {
+            DistributionError::new(FailureKind::Transport, format!("publish extraction: {e}"))
+        })?;
+    } else {
+        for entry in std::fs::read_dir(staging.path()).map_err(|e| {
+            DistributionError::new(FailureKind::Transport, format!("read staging dir: {e}"))
+        })? {
+            let entry = entry.map_err(|e| {
+                DistributionError::new(FailureKind::Transport, format!("read staging entry: {e}"))
+            })?;
+            std::fs::rename(entry.path(), dest.join(entry.file_name())).map_err(|e| {
+                DistributionError::new(
+                    FailureKind::Transport,
+                    format!("publish extracted entry: {e}"),
+                )
+            })?;
         }
     }
+    Ok(index)
 }
 
 fn extract_inner(
@@ -172,7 +199,10 @@ fn extract_inner(
         let name = file_name(archive_path)?;
         if has_volume_suffix(&name) {
             let prefix = volume_prefix(&name);
-            let parent = archive_path.parent().unwrap_or_else(|| Path::new("."));
+            let parent = archive_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
             let mut index = ArchiveIndex {
                 schema: RECEIPT_SCHEMA.to_string(),
                 format,
@@ -250,11 +280,11 @@ fn extract_inner(
         }
         ArchiveFormat::TarZst => {
             let decoder = zstd_reader(&bytes[..])?;
-            extract_tar(decoder, dest, expected_files)?
+            extract_tar(decoder, format, dest, expected_files)?
         }
         ArchiveFormat::TarGz => {
             let decoder = flate2::read::GzDecoder::new(&bytes[..]);
-            extract_tar(decoder, dest, expected_files)?
+            extract_tar(decoder, format, dest, expected_files)?
         }
     };
     check_complete(expected_files, &index)?;
@@ -341,6 +371,7 @@ fn extract_zip_member(archive: &[u8], name: &str, out: &Path) -> Result<(), Dist
 
 fn extract_tar<R: Read>(
     reader: R,
+    format: ArchiveFormat,
     dest: &Path,
     expected_files: Option<&BTreeMap<String, String>>,
 ) -> Result<ArchiveIndex, DistributionError> {
@@ -353,7 +384,7 @@ fn extract_tar<R: Read>(
     })?;
     let mut index = ArchiveIndex {
         schema: RECEIPT_SCHEMA.to_string(),
-        format: ArchiveFormat::TarZst,
+        format,
         entry_count: 0,
         logical_bytes: 0,
         entries: Vec::new(),
@@ -667,6 +698,18 @@ pub fn verify_volumes(dir: &Path, volumes: &[VolumeDescriptor]) -> Result<(), Di
         ));
     }
     for volume in volumes {
+        if volume.name.contains('/')
+            || volume.name.contains('\\')
+            || volume.name.contains('\0')
+            || volume.name == "."
+            || volume.name == ".."
+            || Path::new(&volume.name).is_absolute()
+        {
+            return Err(DistributionError::new(
+                FailureKind::InvalidArchive,
+                format!("unsafe volume name {}", volume.name),
+            ));
+        }
         let path = dir.join(&volume.name);
         if !path.is_file() {
             return Err(DistributionError::new(
@@ -788,21 +831,36 @@ fn has_zip64_eocd(bytes: &[u8]) -> bool {
         .any(|window| window == ZIP64_EOCD_SIG)
 }
 
+/// Only an explicit `01` first volume (or a caller-supplied volume name in a
+/// numbered set) enters the volume-set path; ordinary digit-suffixed ZIP names
+/// such as `archive_zip64.zip` or `release_2026.zip` stay single archives.
 fn has_volume_suffix(name: &str) -> bool {
-    let stem = name.strip_suffix(".zip").unwrap_or(name);
-    match stem.rfind(|c: char| !c.is_ascii_digit()) {
-        Some(split) => {
-            let digits = &stem[split + 1..];
-            digits.len() >= 2 && digits.bytes().all(|b| b.is_ascii_digit())
-        }
-        None => false,
+    volume_split(name).is_some()
+}
+
+fn volume_split(name: &str) -> Option<usize> {
+    let stem = name.strip_suffix(".zip")?;
+    if stem.len() < 3 || !stem.ends_with("01") {
+        return None;
+    }
+    let split = stem.len() - 2;
+    // Require a separator (or a bare `01` stem) so ordinary names such as
+    // `archive_zip64.zip` or `release_2026.zip` remain single archives.
+    match stem[..split].chars().last() {
+        None => Some(split),
+        Some(c) if !c.is_ascii_alphanumeric() => Some(split),
+        _ => None,
     }
 }
 
 fn volume_prefix(name: &str) -> String {
-    let stem = name.strip_suffix(".zip").unwrap_or(name);
-    let split = stem.rfind(|c: char| !c.is_ascii_digit()).unwrap_or(0);
-    stem[..=split].trim_end_matches('-').to_string()
+    match volume_split(name) {
+        Some(start) => {
+            let stem = name.strip_suffix(".zip").unwrap_or(name);
+            stem[..start].to_string()
+        }
+        None => name.strip_suffix(".zip").unwrap_or(name).to_string(),
+    }
 }
 
 fn validate_relative_path(path: &str) -> Result<(), DistributionError> {

@@ -139,6 +139,7 @@ pub async fn bundle_command(command: BundleCommand) -> Result<()> {
             })
         }
         BundleCommand::Pack(args) => {
+            validate_single_file_name(&args.output_name)?;
             if !args.output_name.ends_with(".zip") {
                 bail!("--output-name must end in .zip");
             }
@@ -185,6 +186,7 @@ pub async fn bundle_command(command: BundleCommand) -> Result<()> {
                 let (name, sha256) = spec.split_once('=').ok_or_else(|| {
                     anyhow::anyhow!("invalid --volume '{spec}', expected NAME=SHA256")
                 })?;
+                validate_single_file_name(name)?;
                 volumes.push(ferrocp_network::distribution::VolumeDescriptor {
                     name: name.to_string(),
                     bytes: 0,
@@ -201,6 +203,7 @@ pub async fn bundle_command(command: BundleCommand) -> Result<()> {
         }
         BundleCommand::Fetch(args) => {
             ensure_loopback(&args.addr)?;
+            validate_single_file_name(&args.file_name)?;
             let mut config = RangeTransferConfig::new(
                 args.addr,
                 args.request_path,
@@ -278,13 +281,39 @@ fn volume_prefix(output_name: &str) -> &str {
     output_name.strip_suffix(".zip").unwrap_or(output_name)
 }
 
-fn ensure_loopback(addr: &str) -> Result<()> {
-    let host = addr.split(':').next().unwrap_or("");
-    if host == "127.0.0.1" || host == "[::1]" || host == "localhost" {
-        Ok(())
-    } else {
-        bail!("--addr must target a loopback HTTP fixture, got '{host}'")
+fn validate_single_file_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || std::path::Path::new(name).is_absolute()
+    {
+        bail!("file name must be a single relative path component, got '{name}'");
     }
+    Ok(())
+}
+
+fn ensure_loopback(addr: &str) -> Result<()> {
+    // Prefer structured SocketAddr parsing so IPv6 loopback ([::1]:8080)
+    // resolves correctly; fall back to localhost:port only.
+    if let Ok(socket) = addr.parse::<std::net::SocketAddr>() {
+        if socket.ip().is_loopback() {
+            return Ok(());
+        }
+        bail!(
+            "--addr must target a loopback HTTP fixture, got '{}'",
+            socket.ip()
+        );
+    }
+    let (host, port) = addr
+        .rsplit_once(':')
+        .ok_or_else(|| anyhow::anyhow!("--addr must be host:port, got '{addr}'"))?;
+    if host.eq_ignore_ascii_case("localhost") && port.parse::<u16>().is_ok() {
+        return Ok(());
+    }
+    bail!("--addr must target a loopback HTTP fixture, got '{host}'");
 }
 
 #[cfg(test)]
@@ -303,8 +332,19 @@ mod tests {
     #[test]
     fn loopback_guard_rejects_remote_endpoints() {
         assert!(ensure_loopback("127.0.0.1:8080").is_ok());
+        assert!(ensure_loopback("[::1]:8080").is_ok());
         assert!(ensure_loopback("localhost:8080").is_ok());
         assert!(ensure_loopback("example.com:80").is_err());
+        assert!(ensure_loopback("[::ffff:127.0.0.1]:8080").is_err());
+        assert!(ensure_loopback("127.0.0.1").is_err());
+    }
+
+    #[test]
+    fn single_file_name_guard_rejects_traversal() {
+        assert!(validate_single_file_name("bundle.zip").is_ok());
+        assert!(validate_single_file_name("../escape.zip").is_err());
+        assert!(validate_single_file_name("a/b.zip").is_err());
+        assert!(validate_single_file_name("..\\escape.zip").is_err());
     }
 
     #[test]

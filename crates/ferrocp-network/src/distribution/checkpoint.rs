@@ -101,8 +101,12 @@ impl RangeCheckpoint {
                 "checkpoint has more chunks than the archive size allows",
             ));
         }
+        // Empty slots represent uncommitted ranges (e.g. after clearing a
+        // corrupt staged chunk or committing ranges out of order).
         for hash in &self.chunk_hashes {
-            super::types::parse_sha256(hash)?;
+            if !hash.is_empty() {
+                super::types::parse_sha256(hash)?;
+            }
         }
         Ok(())
     }

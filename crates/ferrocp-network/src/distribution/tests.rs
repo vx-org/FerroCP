@@ -424,9 +424,26 @@ async fn range_checkpoint_restart_and_corrupt_chunk_refusal() {
     assert!(!super::checkpoint::chunk_digest_matches(&reloaded, 0, &bad).unwrap());
     assert!(checkpoint.commit(9999, &sha256_hex(&bad)).is_err());
 
+    // Empty slots from out-of-order commit or cleared corrupt chunks are valid.
+    let mut sparse = RangeCheckpoint::new(
+        "bundle.zip",
+        receipt.sha256.clone(),
+        bytes.len() as u64,
+        256,
+    )
+    .unwrap();
+    sparse.commit(2, &sha256_hex(&bytes[512..768])).unwrap();
+    assert_eq!(sparse.chunk_hashes.len(), 3);
+    assert_eq!(sparse.committed(), 1);
+    sparse.chunk_hashes[0].clear();
+    save_checkpoint(&cp_path, &sparse).unwrap();
+    assert_eq!(load_checkpoint(&cp_path).unwrap().unwrap(), sparse);
+
     // Zero size and malformed digest are refused.
     assert!(RangeCheckpoint::new("x.zip", "0".repeat(64), 0, 4096).is_err());
     assert!(RangeCheckpoint::new("x.zip", "not-a-digest", 100, 4096).is_err());
+    sparse.chunk_hashes[1] = "not-a-digest".to_string();
+    assert!(save_checkpoint(&cp_path, &sparse).is_err());
     std::fs::write(&cp_path, b"{invalid").unwrap();
     assert!(load_checkpoint(&cp_path).is_err());
 }
@@ -557,6 +574,181 @@ fn request_path_and_fixture_resolution_refuse_traversal() {
     assert!(resolve_fixture_path(root.path(), "/%2e%2e/secret").is_none());
     assert!(resolve_fixture_path(root.path(), "/missing.zip").is_none());
     assert_eq!(DEFAULT_CHUNK_BYTES, 512 * 1024);
+}
+
+#[tokio::test]
+async fn local_http_recovers_from_corrupted_staged_chunk() {
+    let temp = tempfile::tempdir().unwrap();
+    let sources = test_sources(temp.path());
+    let staged = temp.path().join("bundle.zip");
+    let receipt = build_zip_sources(&sources, &staged).unwrap();
+    let bytes = std::fs::read(&staged).unwrap();
+    let (server, mut server_handle) = FixtureServer::start(
+        staged.parent().unwrap().to_path_buf(),
+        "bundle.zip".to_string(),
+    )
+    .await;
+
+    let mut config = config_for(
+        &server,
+        temp.path(),
+        &temp.path().join("published"),
+        "bundle.zip",
+        &receipt.sha256,
+    );
+    config.chunk_bytes = 128;
+    config.max_download_chunks = Some(1);
+    assert!(run_range_transfer(&config).await.unwrap().is_none());
+
+    // Tamper with a verified staged chunk; the next restart must clear its
+    // checkpoint slot and re-fetch it instead of failing validation.
+    let work_dir = config.work_dir.clone();
+    let partial = work_dir.join("bundle.zip.partial");
+    let mut corrupted = std::fs::read(&partial).unwrap();
+    corrupted[0] ^= 0xff;
+    std::fs::write(&partial, &corrupted).unwrap();
+
+    config.max_download_chunks = None;
+    let recovered = run_range_transfer(&config)
+        .await
+        .unwrap()
+        .expect("corrupt staged chunk must be re-fetched and published");
+    assert_eq!(recovered.sha256, receipt.sha256);
+    assert_eq!(recovered.chunks_resumed, 0);
+    assert_eq!(recovered.chunks_downloaded, recovered.chunks_verified);
+    assert_eq!(
+        std::fs::read(temp.path().join("published/bundle.zip")).unwrap(),
+        bytes
+    );
+    server_handle.stop();
+}
+
+#[test]
+fn extract_archive_staging_leaves_no_partial_files_and_reports_format() {
+    let temp = tempfile::tempdir().unwrap();
+    let sources = test_sources(temp.path());
+    let expected = expected_map(&sources);
+
+    // Build a standard .tar.gz from a PAX tar using the workspace flate2 crate.
+    let mut tar_bytes = Vec::new();
+    {
+        let mut builder = tar::Builder::new(&mut tar_bytes);
+        for source in &sources {
+            let mut header = tar::Header::new_gnu();
+            let data = std::fs::read(&source.source_path).unwrap();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, &source.relative_path, &data[..])
+                .unwrap();
+        }
+        builder.finish().unwrap();
+    }
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut encoder, &tar_bytes).unwrap();
+    let tar_gz = temp.path().join("bundle.tar.gz");
+    std::fs::write(&tar_gz, encoder.finish().unwrap()).unwrap();
+
+    let valid_dest = temp.path().join("valid");
+    let index = extract_archive(&tar_gz, &valid_dest, Some(&expected)).unwrap();
+    assert_eq!(index.format, ArchiveFormat::TarGz);
+    assert_eq!(index.entries.len(), sources.len());
+    for (relative, hash) in &expected {
+        assert_eq!(
+            sha256_hex(&std::fs::read(valid_dest.join(relative)).unwrap()),
+            *hash
+        );
+    }
+
+    // A missing entry from the expected manifest must leave the destination
+    // completely absent, with no staging directory left behind.
+    let mut short_manifest = expected.clone();
+    short_manifest.insert("absent.txt".to_string(), "0".repeat(64));
+    let failed_dest = temp.path().join("failed");
+    let err = extract_archive(&tar_gz, &failed_dest, Some(&short_manifest)).unwrap_err();
+    assert_eq!(err.kind(), "missing_volume");
+    assert!(!failed_dest.exists());
+    assert_eq!(
+        std::fs::read_dir(temp.path())
+            .unwrap()
+            .filter(|e| e
+                .as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".ferrocp-extract-"))
+            .count(),
+        0
+    );
+
+    // A corrupt volume set likewise refuses publication with zero partial files.
+    let volume_dir = temp.path().join("volumes");
+    let volume_receipt = build_zip_volumes(&sources, &volume_dir, "bundle_", 2).unwrap();
+    std::fs::remove_file(volume_dir.join("bundle_02.zip")).unwrap();
+    let vol_dest = temp.path().join("failed_volumes");
+    let err = extract_archive(
+        &volume_dir.join("bundle_01.zip"),
+        &vol_dest,
+        Some(&expected),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), "missing_volume");
+    assert!(!vol_dest.exists());
+    assert_eq!(
+        std::fs::read_dir(temp.path())
+            .unwrap()
+            .filter(|e| e
+                .as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".ferrocp-extract-"))
+            .count(),
+        0
+    );
+    assert_eq!(volume_receipt.volumes.len(), 2);
+}
+
+#[test]
+fn digit_suffixed_single_zip_and_volume_names() {
+    let temp = tempfile::tempdir().unwrap();
+    let sources = test_sources(temp.path());
+    let staged = temp.path().join("archive_zip64.zip");
+    let receipt = build_zip_sources(&sources, &staged).unwrap();
+    let index = inspect_archive(&staged).unwrap();
+    assert!(index.volumes.is_empty());
+    assert_eq!(index.format, ArchiveFormat::Zip);
+    assert_eq!(index.entries.len(), 4);
+    let dest = temp.path().join("digit_out");
+    let extracted = extract_archive(&staged, &dest, Some(&expected_map(&sources))).unwrap();
+    assert_eq!(extracted.entries.len(), 4);
+
+    // Volume names with separators must preserve their prefix verbatim.
+    let volume_dir = temp.path().join("part_volumes");
+    let volume_receipt = build_zip_volumes(&sources, &volume_dir, "part-", 2).unwrap();
+    assert_eq!(volume_receipt.volumes[0].name, "part-01.zip");
+    assert_eq!(volume_receipt.volumes[1].name, "part-02.zip");
+    let vol_index = inspect_archive(&volume_dir.join("part-01.zip")).unwrap();
+    assert_eq!(vol_index.volumes.len(), 2);
+    assert_eq!(vol_index.entries.len(), 4);
+
+    // Reject traversal in volume descriptors before touching the filesystem.
+    let err = verify_volumes(
+        temp.path(),
+        &[super::VolumeDescriptor {
+            name: "../escape.zip".to_string(),
+            bytes: 1,
+            sha256: "0".repeat(64),
+            entries: Vec::new(),
+        }],
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), "invalid_archive");
+    assert_eq!(
+        std::fs::read(&staged).unwrap().len(),
+        receipt.bytes as usize
+    );
 }
 
 #[test]

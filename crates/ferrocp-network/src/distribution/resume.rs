@@ -76,6 +76,7 @@ pub async fn run_range_transfer(
     std::fs::create_dir_all(&config.work_dir).map_err(|e| {
         DistributionError::new(FailureKind::Transport, format!("create work dir: {e}"))
     })?;
+    validate_single_file_name(&config.file_name)?;
     let checkpoint_path = config
         .work_dir
         .join(format!("{}.checkpoint.json", config.file_name));
@@ -278,11 +279,22 @@ pub async fn run_range_transfer(
             ),
         );
     }
-    drop(staged);
-
-    let bytes = std::fs::read(&staged_path).map_err(|e| {
+    let mut bytes = Vec::new();
+    staged.seek(SeekFrom::Start(0)).map_err(|e| {
+        DistributionError::new(
+            FailureKind::Transport,
+            format!("rewind staged archive: {e}"),
+        )
+    })?;
+    staged.read_to_end(&mut bytes).map_err(|e| {
         DistributionError::new(FailureKind::Transport, format!("read staged archive: {e}"))
     })?;
+    if bytes.len() as u64 != checkpoint.total_bytes {
+        return Err(DistributionError::new(
+            FailureKind::ArchiveDigest,
+            "staged archive size mismatch; refusing publication",
+        ));
+    }
     let whole_digest = super::types::sha256_hex(&bytes);
     if !super::types::digest_matches(&config.expected_sha256, &whole_digest)? {
         return Err(DistributionError::new(
@@ -332,6 +344,23 @@ pub async fn run_range_transfer(
         chunks_resumed: resumed_chunks,
         archive: index,
     }))
+}
+
+fn validate_single_file_name(name: &str) -> Result<(), DistributionError> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || Path::new(name).is_absolute()
+    {
+        return Err(DistributionError::new(
+            FailureKind::InvalidCheckpoint,
+            format!("file name must be a single relative path component: {name}"),
+        ));
+    }
+    Ok(())
 }
 
 fn emit(config: &RangeTransferConfig, sequence: &mut u64, mut event: TransferProgress) {
