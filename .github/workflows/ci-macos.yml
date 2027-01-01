@@ -1,0 +1,115 @@
+name: CI macOS opt-in
+
+# Optional macOS validation triggered by adding `ci:macos` on a PR. Check names
+# are intentionally distinct from the required `CI` workflow so label events
+# never create skipped check runs with required names.
+on:
+  pull_request:
+    branches: [main]
+    types: [labeled, unlabeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-macos-${{ github.ref }}-${{ github.event.label.name }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  rust-test-macos-opt-in:
+    if: ${{ github.event.action == 'labeled' && github.event.label.name == 'ci:macos' }}
+    name: Rust test (macos-latest, opt-in)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-latest
+
+      - name: Check every crate and target
+        run: cargo check --workspace --all-targets --all-features
+
+      - name: Run tests
+        run: cargo test --workspace
+
+  python-build-macos-opt-in:
+    if: ${{ github.event.action == 'labeled' && github.event.label.name == 'ci:macos' }}
+    name: Python extension build (macos-latest, opt-in)
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      UV_PYTHON: "3.11"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: python-build-macos-latest
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+
+      - name: Install build dependencies
+        run: uv sync --group testing --no-install-project
+
+      - name: Build the extension module
+        run: uv run --no-sync maturin develop
+
+      - name: Import the extension module
+        run: |
+          uv run --no-sync python -c "import ferrocp; print(ferrocp.__version__); assert ferrocp.__version__"
+
+  e2e-macos-opt-in:
+    if: ${{ github.event.action == 'labeled' && github.event.label.name == 'ci:macos' }}
+    name: E2E (macos-latest, opt-in)
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      UV_PYTHON: "3.11"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: e2e-macos-latest
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+
+      - name: Install test dependencies
+        run: uv sync --group testing --no-install-project
+
+      - name: Build the extension module
+        run: uv run --no-sync maturin develop
+
+      - name: Build the CLI binary
+        run: cargo build --bin ferrocp
+
+      - name: Point the suite at this build
+        shell: bash
+        run: echo "FERROCP_E2E_CLI=$GITHUB_WORKSPACE/target/debug/ferrocp" >> "$GITHUB_ENV"
+
+      - name: Run the end-to-end suite
+        run: uv run --no-sync pytest tests/e2e -v -rs

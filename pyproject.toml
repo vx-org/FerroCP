@@ -43,6 +43,7 @@ testing = [
     "py-spy>=0.3",
     "psutil>=6.0",
     "nox>=2024.4.15",
+    "pyyaml>=6.0",
 ]
 linting = [
     { include-group = "dev" },
