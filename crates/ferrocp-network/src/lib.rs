@@ -36,6 +36,7 @@
 pub mod client;
 pub mod codec;
 pub mod connection;
+pub mod distribution;
 pub mod protocol;
 pub mod resume;
 pub mod server;
