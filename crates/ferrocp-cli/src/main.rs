@@ -15,12 +15,14 @@ use ferrocp_types::{
 use std::path::PathBuf;
 use tracing::info;
 
+mod bundle;
 mod display;
 mod json_output;
 mod progress;
 mod rm;
 mod scan;
 
+use bundle::{bundle_command, BundleCommand};
 use display::*;
 use json_output::CopyResultJson;
 use rm::{rm_command, RmOptions};
@@ -200,6 +202,9 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Standard archive distribution and resumable local HTTP delivery
+    #[command(subcommand)]
+    Bundle(BundleCommand),
     /// Show configuration
     ///
     /// Prints the effective configuration as JSON: the built-in defaults with
@@ -342,6 +347,9 @@ async fn main() -> Result<()> {
                 skip_names: skip,
             })
             .await?;
+        }
+        Commands::Bundle(command) => {
+            bundle_command(command).await?;
         }
         Commands::Config { default } => {
             config_command(default, cli.config.as_deref()).await?;
